@@ -599,8 +599,6 @@ export function shouldResetTaskSessionForWake(
 ) {
   if (contextSnapshot?.forceFreshSession === true) return true;
 
-  const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
-  if (wakeReason === "issue_assigned") return true;
   return false;
 }
 
@@ -616,8 +614,6 @@ function describeSessionResetReason(
 ) {
   if (contextSnapshot?.forceFreshSession === true) return "forceFreshSession was requested";
 
-  const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
-  if (wakeReason === "issue_assigned") return "wake reason is issue_assigned";
   return null;
 }
 
@@ -722,6 +718,30 @@ function isProcessAlive(pid: number | null | undefined) {
     if (code === "EPERM") return true;
     if (code === "ESRCH") return false;
     return false;
+  }
+}
+
+async function terminateDetachedProcessByPid(pid: number, graceSec: number) {
+  if (!isProcessAlive(pid)) return;
+
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ESRCH") throw error;
+    return;
+  }
+
+  const graceMs = Math.max(1, graceSec) * 1000;
+  await new Promise((resolve) => setTimeout(resolve, graceMs));
+
+  if (!isProcessAlive(pid)) return;
+
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ESRCH") throw error;
   }
 }
 
@@ -1564,16 +1584,18 @@ export function heartbeatService(db: Db) {
     run: typeof heartbeatRuns.$inferSelect,
     agent: typeof agents.$inferSelect,
     now: Date,
+    opts?: { errorCode?: "process_lost" | "process_stalled" },
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
     const issueId = readNonEmptyString(contextSnapshot.issueId);
     const taskKey = deriveTaskKey(contextSnapshot, null);
     const sessionBefore = await resolveSessionBeforeForWakeup(agent, taskKey);
+    const retryReason = opts?.errorCode === "process_stalled" ? "process_stalled" : "process_lost";
     const retryContextSnapshot = {
       ...contextSnapshot,
       retryOfRunId: run.id,
       wakeReason: "process_lost_retry",
-      retryReason: "process_lost",
+      retryReason,
     };
 
     const queued = await db.transaction(async (tx) => {
@@ -1588,6 +1610,7 @@ export function heartbeatService(db: Db) {
           payload: {
             ...(issueId ? { issueId } : {}),
             retryOfRunId: run.id,
+            retryReason,
           },
           status: "queued",
           requestedByActorType: "system",
@@ -1793,6 +1816,7 @@ export function heartbeatService(db: Db) {
       .select({
         run: heartbeatRuns,
         adapterType: agents.adapterType,
+        adapterConfig: agents.adapterConfig,
       })
       .from(heartbeatRuns)
       .innerJoin(agents, eq(heartbeatRuns.agentId, agents.id))
@@ -1800,17 +1824,116 @@ export function heartbeatService(db: Db) {
 
     const reaped: string[] = [];
 
-    for (const { run, adapterType } of activeRuns) {
-      if (runningProcesses.has(run.id) || activeRunExecutions.has(run.id)) continue;
+    for (const { run, adapterType, adapterConfig } of activeRuns) {
+      const inMemoryProcess = runningProcesses.get(run.id);
+      const hasActiveExecution = activeRunExecutions.has(run.id);
+      const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
+      const isStale = staleThresholdMs > 0 && now.getTime() - refTime >= staleThresholdMs;
+      const tracksLocalChild = isTrackedLocalChildProcessAdapter(adapterType);
 
-      // Apply staleness threshold to avoid false positives
-      if (staleThresholdMs > 0) {
-        const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
-        if (now.getTime() - refTime < staleThresholdMs) continue;
+      if (inMemoryProcess || hasActiveExecution) {
+        const shouldTreatAsStalled =
+          isStale &&
+          tracksLocalChild &&
+          !!run.processPid &&
+          !!inMemoryProcess &&
+          isProcessAlive(run.processPid);
+
+        if (!shouldTreatAsStalled) continue;
+
+        const stalledMessage = `Process stalled -- child pid ${run.processPid} made no Paperclip-visible progress for ${Math.round(staleThresholdMs / 60000)} minute(s)`;
+        inMemoryProcess.child.kill("SIGTERM");
+        runningProcesses.delete(run.id);
+        activeRunExecutions.delete(run.id);
+
+        let finalizedRun = await setRunStatus(run.id, "failed", {
+          error: `${stalledMessage}; retrying once`,
+          errorCode: "process_stalled",
+          finishedAt: now,
+        });
+        await setWakeupStatus(run.wakeupRequestId, "failed", {
+          finishedAt: now,
+          error: `${stalledMessage}; retrying once`,
+        });
+        if (!finalizedRun) finalizedRun = await getRun(run.id);
+        if (!finalizedRun) continue;
+
+        let retriedRun: typeof heartbeatRuns.$inferSelect | null = null;
+        if ((run.processLossRetryCount ?? 0) < 1) {
+          const agent = await getAgent(run.agentId);
+          if (agent) {
+            retriedRun = await enqueueProcessLossRetry(finalizedRun, agent, now, { errorCode: "process_stalled" });
+          }
+        }
+        if (!retriedRun) {
+          await releaseIssueExecutionAndPromote(finalizedRun);
+        }
+
+        await appendRunEvent(finalizedRun, await nextRunEventSeq(finalizedRun.id), {
+          eventType: "lifecycle",
+          stream: "system",
+          level: "error",
+          message: retriedRun ? `${stalledMessage}; queued retry ${retriedRun.id}` : stalledMessage,
+          payload: {
+            processPid: run.processPid,
+            ...(retriedRun ? { retryRunId: retriedRun.id } : {}),
+          },
+        });
+
+        await finalizeAgentStatus(run.agentId, "failed");
+        await startNextQueuedRunForAgent(run.agentId);
+        reaped.push(run.id);
+        continue;
       }
 
-      const tracksLocalChild = isTrackedLocalChildProcessAdapter(adapterType);
+      // Apply staleness threshold to avoid false positives
+      if (staleThresholdMs > 0 && !isStale) continue;
       if (tracksLocalChild && run.processPid && isProcessAlive(run.processPid)) {
+        const graceSec = Math.max(1, asNumber(parseObject(adapterConfig).graceSec, 20));
+        if (isStale) {
+          const stalledMessage = `Process stalled -- detached child pid ${run.processPid} made no Paperclip-visible progress for ${Math.round(staleThresholdMs / 60000)} minute(s)`;
+          await terminateDetachedProcessByPid(run.processPid, graceSec);
+
+          let finalizedRun = await setRunStatus(run.id, "failed", {
+            error: `${stalledMessage}; retrying once`,
+            errorCode: "process_stalled",
+            finishedAt: now,
+          });
+          await setWakeupStatus(run.wakeupRequestId, "failed", {
+            finishedAt: now,
+            error: `${stalledMessage}; retrying once`,
+          });
+          if (!finalizedRun) finalizedRun = await getRun(run.id);
+          if (!finalizedRun) continue;
+
+          let retriedRun: typeof heartbeatRuns.$inferSelect | null = null;
+          if ((run.processLossRetryCount ?? 0) < 1) {
+            const agent = await getAgent(run.agentId);
+            if (agent) {
+              retriedRun = await enqueueProcessLossRetry(finalizedRun, agent, now, { errorCode: "process_stalled" });
+            }
+          }
+          if (!retriedRun) {
+            await releaseIssueExecutionAndPromote(finalizedRun);
+          }
+
+          await appendRunEvent(finalizedRun, await nextRunEventSeq(finalizedRun.id), {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "error",
+            message: retriedRun ? `${stalledMessage}; terminated detached pid and queued retry ${retriedRun.id}` : `${stalledMessage}; terminated detached pid`,
+            payload: {
+              processPid: run.processPid,
+              ...(retriedRun ? { retryRunId: retriedRun.id } : {}),
+            },
+          });
+
+          await finalizeAgentStatus(run.agentId, "failed");
+          await startNextQueuedRunForAgent(run.agentId);
+          reaped.push(run.id);
+          continue;
+        }
+
         if (run.errorCode !== DETACHED_PROCESS_ERROR_CODE) {
           const detachedMessage = `Lost in-memory process handle, but child pid ${run.processPid} is still alive`;
           const detachedRun = await setRunStatus(run.id, "running", {
