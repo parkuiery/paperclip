@@ -37,9 +37,16 @@ feedback-export-*
 *.tmp
 .vscode/
 .claude/settings.local.json
+.claude/CLAUDE.md
 .paperclip-local/
 /.idea/
 /.agents/
+/.omc/
+/.omx/
+/server/.omc/
+/server/.omx/
+/node
+/paperclip@
 
 # Doc maintenance cursor
 .doc-review-cursor
