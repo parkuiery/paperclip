@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { sessionCodec as claudeSessionCodec } from "@paperclipai/adapter-claude-local/server";
-import { sessionCodec as codexSessionCodec, isCodexUnknownSessionError } from "@paperclipai/adapter-codex-local/server";
+import { sessionCodec as codexSessionCodec, isCodexContextWindowExhaustedError, isCodexUnknownSessionError } from "@paperclipai/adapter-codex-local/server";
 import {
   sessionCodec as cursorSessionCodec,
   isCursorUnknownSessionError,
@@ -122,6 +122,27 @@ describe("codex resume recovery detection", () => {
     ).toBe(true);
     expect(
       isCodexUnknownSessionError(
+        '{"type":"result","ok":true}',
+        "",
+      ),
+    ).toBe(false);
+  });
+
+  it("detects context-window exhaustion from codex output", () => {
+    expect(
+      isCodexContextWindowExhaustedError(
+        `{"type":"error","message":"Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."}`,
+        "",
+      ),
+    ).toBe(true);
+    expect(
+      isCodexContextWindowExhaustedError(
+        "",
+        "Start a new thread or clear earlier history before retrying.",
+      ),
+    ).toBe(true);
+    expect(
+      isCodexContextWindowExhaustedError(
         '{"type":"result","ok":true}',
         "",
       ),

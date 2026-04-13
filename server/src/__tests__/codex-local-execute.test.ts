@@ -29,6 +29,40 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, c
   await fs.chmod(commandPath, 0o755);
 }
 
+async function writeRetryingFakeCodexCommand(commandPath: string): Promise<void> {
+  const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+
+const capturePath = process.env.PAPERCLIP_TEST_CAPTURE_PATH;
+const statePath = process.env.PAPERCLIP_TEST_STATE_PATH;
+const prompt = fs.readFileSync(0, "utf8");
+const argv = process.argv.slice(2);
+const attempts = statePath && fs.existsSync(statePath)
+  ? JSON.parse(fs.readFileSync(statePath, "utf8"))
+  : [];
+attempts.push({ argv, prompt });
+if (statePath) {
+  fs.writeFileSync(statePath, JSON.stringify(attempts), "utf8");
+}
+if (capturePath) {
+  fs.writeFileSync(capturePath, JSON.stringify({ attempts }, null, 2), "utf8");
+}
+const isResume = argv.includes("resume");
+if (isResume) {
+  console.log(JSON.stringify({
+    type: "error",
+    message: "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.",
+  }));
+  process.exit(1);
+}
+console.log(JSON.stringify({ type: "thread.started", thread_id: "codex-session-fresh" }));
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "fresh session ok" } }));
+console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 2, cached_input_tokens: 0, output_tokens: 2 } }));
+`;
+  await fs.writeFile(commandPath, script, "utf8");
+  await fs.chmod(commandPath, 0o755);
+}
+
 type CapturePayload = {
   argv: string[];
   prompt: string;
@@ -189,6 +223,74 @@ describe("codex execute", () => {
       expect(result.errorMessage).toBeNull();
       expect(commandNotes).toContain(
         "Codex exec automatically applies repo-scoped AGENTS.md instructions from the current workspace; Paperclip does not currently suppress that discovery.",
+      );
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("retries with a fresh session when a resumed Codex session hits the context window", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-execute-retry-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "codex");
+    const capturePath = path.join(root, "capture.json");
+    const statePath = path.join(root, "state.json");
+    await fs.mkdir(workspace, { recursive: true });
+    await writeRetryingFakeCodexCommand(commandPath);
+
+    const previousHome = process.env.HOME;
+    process.env.HOME = root;
+
+    try {
+      const logs: LogEntry[] = [];
+      const result = await execute({
+        runId: "run-retry",
+        agent: {
+          id: "agent-1",
+          companyId: "company-1",
+          name: "Codex Coder",
+          adapterType: "codex_local",
+          adapterConfig: {},
+        },
+        runtime: {
+          sessionId: "codex-stale-session",
+          sessionParams: null,
+          sessionDisplayId: "codex-stale-session",
+          taskKey: null,
+        },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          env: {
+            PAPERCLIP_TEST_CAPTURE_PATH: capturePath,
+            PAPERCLIP_TEST_STATE_PATH: statePath,
+          },
+          promptTemplate: "Follow the paperclip heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async (stream, chunk) => {
+          logs.push({ stream, chunk });
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+      expect(result.sessionId).toBe("codex-session-fresh");
+      expect(result.clearSession).toBe(false);
+
+      const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as { attempts: Array<{ argv: string[]; prompt: string }> };
+      expect(capture.attempts).toHaveLength(2);
+      expect(capture.attempts[0]?.argv).toEqual(expect.arrayContaining(["resume", "codex-stale-session", "-"]));
+      expect(capture.attempts[1]?.argv).not.toContain("resume");
+      expect(capture.attempts[1]?.argv.at(-1)).toBe("-");
+      expect(logs).toContainEqual(
+        expect.objectContaining({
+          stream: "stdout",
+          chunk: expect.stringContaining('Codex resume session "codex-stale-session" exhausted the context window; retrying with a fresh session.'),
+        }),
       );
     } finally {
       if (previousHome === undefined) delete process.env.HOME;

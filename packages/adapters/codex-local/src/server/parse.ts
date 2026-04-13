@@ -61,13 +61,24 @@ export function parseCodexJsonl(stdout: string) {
   };
 }
 
-export function isCodexUnknownSessionError(stdout: string, stderr: string): boolean {
-  const haystack = `${stdout}\n${stderr}`
+function buildHaystack(stdout: string, stderr: string): string {
+  return `${stdout}\n${stderr}`
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean)
     .join("\n");
+}
+
+export function isCodexUnknownSessionError(stdout: string, stderr: string): boolean {
+  const haystack = buildHaystack(stdout, stderr);
   return /unknown (session|thread)|session .* not found|thread .* not found|conversation .* not found|missing rollout path for thread|state db missing rollout path/i.test(
+    haystack,
+  );
+}
+
+export function isCodexContextWindowExhaustedError(stdout: string, stderr: string): boolean {
+  const haystack = buildHaystack(stdout, stderr);
+  return /ran out of room in the model'?s context window|start a new thread or clear earlier history before retrying|context window/i.test(
     haystack,
   );
 }

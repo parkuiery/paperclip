@@ -23,7 +23,7 @@ import {
   joinPromptSections,
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
-import { parseCodexJsonl, isCodexUnknownSessionError } from "./parse.js";
+import { parseCodexJsonl, isCodexContextWindowExhaustedError, isCodexUnknownSessionError } from "./parse.js";
 import { pathExists, prepareManagedCodexHome, resolveManagedCodexHomeDir, resolveSharedCodexHomeDir } from "./codex-home.js";
 import { resolveCodexDesiredSkillNames } from "./skills.js";
 
@@ -616,15 +616,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   };
 
   const initial = await runAttempt(sessionId);
-  if (
+  const shouldRetryFreshSession =
     sessionId &&
     !initial.proc.timedOut &&
     (initial.proc.exitCode ?? 0) !== 0 &&
-    isCodexUnknownSessionError(initial.proc.stdout, initial.rawStderr)
-  ) {
+    (isCodexUnknownSessionError(initial.proc.stdout, initial.rawStderr) ||
+      isCodexContextWindowExhaustedError(initial.proc.stdout, initial.rawStderr));
+
+  if (shouldRetryFreshSession) {
+    const retryReason = isCodexUnknownSessionError(initial.proc.stdout, initial.rawStderr)
+      ? `Codex resume session "${sessionId}" is unavailable`
+      : `Codex resume session "${sessionId}" exhausted the context window`;
     await onLog(
       "stdout",
-      `[paperclip] Codex resume session "${sessionId}" is unavailable; retrying with a fresh session.\n`,
+      `[paperclip] ${retryReason}; retrying with a fresh session.\n`,
     );
     const retry = await runAttempt(null);
     return toResult(retry, true);
